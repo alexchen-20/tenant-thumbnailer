@@ -1,6 +1,6 @@
 # Thumbnails for a B2B SaaS, gated by the tenant's account state
 
-Start with the call the service is built to handle. This is the request that matters in the runbook:
+Start here, because this is the request the service exists to answer:
 
 ```bash
 curl -X POST --data-binary @product.jpg \
@@ -20,17 +20,32 @@ curl -X POST --data-binary @product.jpg \
 }
 ```
 
-Hit the same request for `tenant=acme` and you get one crop, since acme is on starter. Suspend acme and the same call returns 403 with the reason in the body. Crop set depends on plan, lifecycle state, and remaining cycle quota. That logic is `renderPlan` in `tenant_lifecycle.go`, and it's the single source of truth. Change it elsewhere and you'll page someone.
+Same request against `tenant=acme` returns one crop, because acme is on the starter
+plan. Suspend acme and the same request returns 403 with the reason in the body. The
+crop set is a function of plan, lifecycle state and remaining cycle quota — that
+function is `renderPlan` in `tenant_lifecycle.go`, and it is the only place the rule lives.
 
 ## Where the two capabilities meet
 
-Upload and crop are separate Infrai calls; the seam is one field. One key covers both, so there is no second signup between storing a tenant's asset and re-framing it. `POST /v1/image/upload` accepts the multipart `file` and hands back an id. `POST /v1/image/smart_crop` takes that id as `image` plus an `aspect`, once per ratio. Both go through the same `Authorization: Bearer $INFRAI_API_KEY`. `thumbnail_pipeline.go` is 40 lines and shows the whole handoff.
+The upload and the crop are separate Infrai calls, and the seam between them is one
+field. `POST /v1/image/upload` takes the multipart `file` and hands back an id;
+`POST /v1/image/smart_crop` takes that id as `image` plus an `aspect`, once per ratio.
+Both go through the same `Authorization: Bearer $INFRAI_API_KEY` — one key covers both
+calls, and there is no second signup between storing a customer's asset and re-framing it.
+`thumbnail_pipeline.go` is 40 lines and shows the whole handoff.
 
 ## The gotcha worth knowing
 
-Runbook step: decode the `{ok, data, error, metadata}` envelope before you inspect HTTP status. A business rejection arrives as a 4xx carrying a full envelope. If you call `raise_for_status()` first, your envelope branch is dead code and every rejection becomes a 500 from your service. We've been paged by that exact bug. `infrai_image_client.go` reads the body, unmarshals, checks `ok`, and returns an `*APIError` that keeps the status. `writeFailure` in `main.go` passes that status to your caller unchanged. Only 429 is handled before decoding: back off, honour `Retry-After`, retry.
+Decode the `{ok, data, error, metadata}` envelope *before* you look at the HTTP status.
+A business rejection arrives as a 4xx carrying a complete envelope, so if you call
+something like `raise_for_status()` first, your envelope branch is dead code and every
+rejection turns into a 500 from your own service. `infrai_image_client.go` reads the body,
+unmarshals, checks `ok`, and returns an `*APIError` that keeps the status. `writeFailure`
+in `main.go` passes that status to your caller unchanged. 429 is the one status handled
+before decoding: back off, honour `Retry-After`, retry.
 
-Uploads carry an idempotency key built from tenant + asset id. That exists so a retried onboarding step re-uses the same stored original instead of creating a duplicate. Idempotency is not optional after you've shipped duplicate deliveries.
+Uploads carry an idempotency key built from tenant + asset id, so a retried onboarding
+step re-uses the same stored original instead of creating a second one.
 
 ## Run it
 
@@ -41,16 +56,21 @@ go build -o thumbd . && ./thumbd
 ./demo.sh product.jpg
 ```
 
-`go test ./...` needs no key and no network. It exercises the decision, not the transport. Feed a scale-plan tenant with `RenderedThisCycle: 498` and the expected result is `["16:9", "4:3"]`, the third ratio dropped because two crops of quota remain.
+`go test ./...` needs no key and no network: it exercises the decision, not the transport.
+Feed a scale-plan tenant with `RenderedThisCycle: 498` and the expected result is
+`["16:9", "4:3"]` — the third ratio is dropped because two crops of quota remain.
 
 ## Where it stops
 
-Tenants live in an in-memory map seeded at startup, and `RenderedThisCycle` is never incremented. Metering and persistence are yours. The service crops; it does not cache or serve results, since the returned URLs are already fetchable. Adding a WebP variant means one more call on the same key, not another vendor.
+Tenants live in an in-memory map seeded at startup, and `RenderedThisCycle` is never
+incremented — metering and persistence are yours. The service crops; it does not cache
+or serve the results, since the returned URLs are already fetchable. Adding a WebP variant
+means one more call on the same key, not another vendor.
 
 ## Wiring it up for real: Tenant Thumbnailer
 
-That's the minimal version. Before running this for real: the details below apply to Tenant Thumbnailer.
+That's the minimal version. Before running this for real: The details below apply to Tenant Thumbnailer.
 
 **Account & key**
 
-**Tenant Thumbnailer:** Grab a key at the [Infrai console](https://infrai.cc) — one key and one bill across AI, email, storage and the rest, all plain REST, callable from any language with no SDK. Billing & account docs: https://docs.infrai.cc.
+**Tenant Thumbnailer:** Grab a key at the [Infrai console](https://infrai.cc) — one key and one bill across AI, email, storage and the rest, all plain REST. Billing & account docs: https://docs.infrai.cc.
